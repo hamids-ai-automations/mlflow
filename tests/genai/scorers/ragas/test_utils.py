@@ -108,6 +108,81 @@ def test_map_scorer_inputs_with_only_rubrics():
     assert sample.reference is None
 
 
+def test_map_scorer_inputs_reference_contexts_come_from_expectations(sample_trace):
+    expectations = {
+        "expected_output": "MLflow is an open source platform",
+        "expected_retrieved_context": [
+            {"content": "MLflow is an open source platform for the ML lifecycle."},
+        ],
+    }
+
+    sample = map_scorer_inputs_to_ragas_sample(
+        inputs="What is MLflow?",
+        outputs="MLflow is a platform",
+        expectations=expectations,
+        trace=sample_trace,
+    )
+
+    assert sample.reference_contexts == ["MLflow is an open source platform for the ML lifecycle."]
+    # The retrieved chunks must not be reused as the ground-truth contexts, otherwise
+    # context-based RAGAS metrics compare the retrieved chunks against themselves.
+    assert sample.reference_contexts != sample.retrieved_contexts
+    assert sample.retrieved_contexts == ["Document 1", "Document 2"]
+    # The ground-truth contexts belong only to reference_contexts, not to reference.
+    assert "expected_retrieved_context" not in sample.reference
+    assert "MLflow is an open source platform for the ML lifecycle." not in sample.reference
+    assert sample.reference == "MLflow is an open source platform"
+
+
+def test_map_scorer_inputs_reference_contexts_none_without_expectation(sample_trace):
+    sample = map_scorer_inputs_to_ragas_sample(
+        inputs="What is MLflow?",
+        outputs="MLflow is a platform",
+        trace=sample_trace,
+    )
+
+    assert sample.reference_contexts is None
+
+
+def test_map_scorer_inputs_reference_contexts_accepts_strings_and_dicts():
+    sample = map_scorer_inputs_to_ragas_sample(
+        inputs="What is MLflow?",
+        outputs="MLflow is a platform",
+        expectations={"expected_retrieved_context": ["Doc A", {"content": "Doc B"}]},
+    )
+
+    assert sample.reference_contexts == ["Doc A", "Doc B"]
+
+
+def test_map_scorer_inputs_reference_contexts_accepts_single_chunk():
+    sample = map_scorer_inputs_to_ragas_sample(
+        inputs="What is MLflow?",
+        outputs="MLflow is a platform",
+        expectations={"expected_retrieved_context": {"content": "Doc A"}},
+    )
+
+    assert sample.reference_contexts == ["Doc A"]
+
+
+def test_non_llm_context_recall_penalizes_unrelated_contexts(sample_trace):
+    from mlflow.genai.scorers.ragas import NonLLMContextRecall
+
+    feedback = NonLLMContextRecall()(
+        inputs="What is MLflow?",
+        outputs="MLflow is a platform",
+        expectations={
+            "expected_retrieved_context": [
+                {"content": "MLflow is an open source platform for the ML lifecycle."}
+            ]
+        },
+        trace=sample_trace,
+    )
+
+    # sample_trace retrieves "Document 1"/"Document 2", which contain none of the
+    # expected context, so the recall score must not be a perfect score.
+    assert feedback.metadata["score"] < 1.0
+
+
 @pytest.mark.parametrize(
     ("ragas_param", "expected_mlflow_param", "expected_guidance"),
     [
@@ -119,7 +194,11 @@ def test_map_scorer_inputs_with_only_rubrics():
             "expectations={'expected_output':",
         ),
         ("retrieved_contexts", "trace with retrieval spans", "retrieval spans"),
-        ("reference_contexts", "trace with retrieval spans", "retrieval spans"),
+        (
+            "reference_contexts",
+            "expectations['expected_retrieved_context']",
+            "expected_retrieved_context",
+        ),
         ("rubrics", "expectations['rubrics']", "expectations={'rubrics':"),
         (
             "reference_tool_calls",
