@@ -54,6 +54,11 @@ class AsyncTraceExportQueue:
 
         atexit.register(self._at_exit_callback)
 
+    @property
+    def max_workers(self) -> int:
+        """Number of worker threads that consume the queue concurrently."""
+        return self._max_workers
+
     def put(self, task: Task):
         """Put a new task to the queue for processing."""
         with self._lock:

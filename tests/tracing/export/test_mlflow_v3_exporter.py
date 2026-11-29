@@ -777,6 +777,112 @@ def test_no_log_spans_to_artifacts_if_stored_in_tracking_store(monkeypatch):
         mock_start_trace.assert_called_once()
 
 
+class _OutOfOrderAsyncQueue:
+    """Async queue stand-in that runs the trace task before the span write of the same trace.
+
+    This is the worst case for the #27258 race: the trace creation task reaches the backend
+    while the span batch is still being written, so the server has not committed
+    ``spansLocation=TRACKING_STORE`` when ``start_trace`` runs.
+    """
+
+    def __init__(self):
+        self.tasks = []
+        self.max_workers = 4
+
+    def put(self, task):
+        self.tasks.append(task)
+
+    def flush_span_write_last(self):
+        span_task, trace_task = self.tasks[0], self.tasks[1]
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            trace_future = pool.submit(trace_task.handle)
+            # Let the trace task reach the span-logging barrier before the span write starts.
+            time.sleep(0.1)
+            span_future = pool.submit(span_task.handle)
+            trace_future.result()
+            span_future.result()
+
+
+@pytest.mark.parametrize("span_logging_fails", [False, True], ids=["success", "failure"])
+def test_trace_export_waits_for_async_span_logging(monkeypatch, span_logging_fails):
+    """The full-trace export must not race with the span write of the same trace.
+
+    Otherwise ``start_trace`` returns trace info without ``spansLocation`` and the spans are
+    uploaded a second time as a ``traces.json`` artifact (#27258).
+    """
+    monkeypatch.setenv("MLFLOW_ENABLE_ASYNC_TRACE_LOGGING", "true")
+    mlflow.flush_trace_async_logging()
+
+    now_ns = int(time.time() * 1e9)
+    otel_span = create_mock_otel_span(
+        name="root",
+        trace_id=77777,
+        span_id=1,
+        parent_id=None,
+        start_time=now_ns - 1_000_000,
+        end_time=now_ns,
+    )
+    trace_id = generate_trace_id_v3(otel_span)
+    span = LiveSpan(otel_span, trace_id)
+
+    trace_manager = InMemoryTraceManager.get_instance()
+    trace_info = create_test_trace_info(trace_id, _EXPERIMENT_ID)
+    trace_manager.register_trace(otel_span.context.trace_id, trace_info)
+    trace_manager.register_span(span)
+
+    spans_logged = threading.Event()
+    tags_seen_by_start_trace = []
+
+    def fake_log_spans(*args, **kwargs):
+        # Simulate a span write that is slow enough for the trace task to run first.
+        time.sleep(0.3)
+        if span_logging_fails:
+            raise NotImplementedError
+        spans_logged.set()
+
+    def fake_start_trace(client, trace_info_arg, *args, **kwargs):
+        # Mimic the server: the spansLocation tag is only visible once spans are committed.
+        returned_trace_info = create_test_trace_info(trace_id, _EXPERIMENT_ID)
+        if spans_logged.is_set():
+            returned_trace_info.tags[TraceTagKey.SPANS_LOCATION] = (
+                SpansLocation.TRACKING_STORE.value
+            )
+        tags_seen_by_start_trace.append(
+            returned_trace_info.tags.get(TraceTagKey.SPANS_LOCATION)
+        )
+        return returned_trace_info
+
+    with (
+        mock.patch(
+            "mlflow.tracing.client.TracingClient.start_trace", autospec=True,
+            side_effect=fake_start_trace,
+        ),
+        mock.patch(
+            "mlflow.tracing.client.TracingClient.log_spans", autospec=True,
+            side_effect=fake_log_spans,
+        ),
+        mock.patch(
+            "mlflow.tracing.client.TracingClient._upload_trace_data", return_value=None
+        ) as mock_upload_trace_data,
+        mock.patch("mlflow.tracing.client.TracingClient._upload_attachments", return_value=None),
+    ):
+        exporter = MlflowV3SpanExporter()
+        queue = _OutOfOrderAsyncQueue()
+        exporter._async_queue = queue
+        exporter.export([otel_span])
+        queue.flush_span_write_last()
+
+    if span_logging_fails:
+        # Spans never reach the store, so the payload must still be uploaded: no data loss.
+        mock_upload_trace_data.assert_called_once()
+    else:
+        mock_upload_trace_data.assert_not_called()
+        assert tags_seen_by_start_trace == [SpansLocation.TRACKING_STORE.value]
+
+    # The barrier must not leak after the trace has been exported.
+    assert exporter._pending_span_logging == {}
+
+
 def test_batch_write_skipped_when_store_unsupported(monkeypatch):
     monkeypatch.setenv("MLFLOW_ENABLE_ASYNC_TRACE_LOGGING", "false")
     now_ns = int(time.time() * 1e9)

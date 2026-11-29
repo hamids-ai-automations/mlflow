@@ -37,6 +37,12 @@ _logger = logging.getLogger(__name__)
 # HTTP statuses that mean the caller's credential was rejected.
 _AUTH_FAILURE_STATUS_CODES = (401, 403)
 
+# Upper bound on how long the full-trace export waits for the async span write of the
+# same trace to complete. Span writes and trace creation are two separate queue tasks; the
+# wait only exists to keep them ordered (see `_wait_for_pending_span_logging`), so the bound
+# keeps a stalled backend from stalling the export pipeline indefinitely.
+_SPAN_LOGGING_BARRIER_TIMEOUT_SECONDS = 30.0
+
 
 def _is_auth_failure(exc: Exception) -> bool:
     """Return True if *exc* indicates that the caller's credential was rejected.
@@ -101,6 +107,14 @@ class MlflowV3SpanExporter(SpanExporter):
         self._deferred_lock = threading.Lock()
         self._trace_export_lock = threading.Lock()
 
+        # Events keyed by MLflow trace ID whose span batch is still being written by an
+        # in-flight async task. The full-trace export waits on the event so that the
+        # server has committed `spansLocation=TRACKING_STORE` before `start_trace` runs.
+        # Without that ordering the returned trace info lacks the tag and the same spans
+        # are re-uploaded as a `traces.json` artifact.
+        self._pending_span_logging: dict[str, threading.Event] = {}
+        self._pending_span_logging_lock = threading.Lock()
+
     def export(self, spans: Sequence[ReadableSpan]) -> None:
         """
         Export the spans to the destination.
@@ -140,7 +154,13 @@ class MlflowV3SpanExporter(SpanExporter):
                 self._async_queue.put(
                     task=Task(
                         handler=self._log_spans,
-                        args=(experiment_id, spans_to_log, workspace, remote_trace_ids),
+                        args=(
+                            experiment_id,
+                            spans_to_log,
+                            workspace,
+                            remote_trace_ids,
+                            self._register_span_logging_barrier(spans_to_log),
+                        ),
                         error_msg="Failed to log spans to the trace server.",
                     )
                 )
@@ -290,48 +310,91 @@ class MlflowV3SpanExporter(SpanExporter):
         else:
             self._log_trace(trace, prompts=manager_trace.prompts, workspace=workspace)
 
+    def _register_span_logging_barrier(self, spans: Sequence[Span]) -> threading.Event | None:
+        """Register the barrier that the full-trace export of `spans` waits on.
+
+        Span logging and trace creation are enqueued as independent tasks, so with more than
+        one worker the trace task can reach the server before the span write of the same
+        trace commits. The server only sets `spansLocation=TRACKING_STORE` when it stores
+        spans, so an early `start_trace` returns trace info without that tag and the exporter
+        re-uploads the very same spans as a `traces.json` artifact.
+
+        Returns the event to be set once the span write finishes, or None when no barrier is
+        needed because the queue is strictly FIFO (single worker) and therefore already
+        preserves the order in which the tasks were enqueued.
+        """
+        if self._async_queue.max_workers <= 1:
+            return None
+        barrier = threading.Event()
+        with self._pending_span_logging_lock:
+            for span in spans:
+                self._pending_span_logging[span.trace_id] = barrier
+        return barrier
+
+    def _wait_for_pending_span_logging(self, trace_id: str) -> None:
+        """Block until the in-flight async span write of `trace_id`, if any, has finished."""
+        with self._pending_span_logging_lock:
+            barrier = self._pending_span_logging.get(trace_id)
+        if barrier is None:
+            return
+
+        if not barrier.wait(timeout=_SPAN_LOGGING_BARRIER_TIMEOUT_SECONDS):
+            # Fall back to the unordered behaviour rather than dropping the trace: the full
+            # payload upload is redundant in the common case but never loses data.
+            _logger.debug(
+                "Timed out after %.0fs waiting for the async span write of trace %s; "
+                "exporting the full trace payload instead.",
+                _SPAN_LOGGING_BARRIER_TIMEOUT_SECONDS,
+                trace_id,
+            )
+        with self._pending_span_logging_lock:
+            self._pending_span_logging.pop(trace_id, None)
+
     def _log_spans(
         self,
         experiment_id: str,
         spans: list[Span],
         workspace: str | None = None,
         remote_trace_ids: set[str] | None = None,
+        span_logging_done: threading.Event | None = None,
     ) -> None:
-        """
-        Helper method to log spans with error handling.
+        """Helper method to log spans with error handling.
 
         Args:
-            experiment_id: The experiment ID to log spans to.
-            spans: List of spans to log.
+            experiment_id: The experiment ID the spans belong to.
+            spans: Spans to log.
             workspace: Optional workspace name captured on the originating thread.
-                When provided, a ServerWorkspaceContext is applied so that HTTP calls
-                on the async worker thread include the correct X-MLFLOW-WORKSPACE header
-                without mutating process-wide environment variables.
-            remote_trace_ids: MLflow trace IDs of remote (distributed) traces. Attachments of
-                spans in these traces are uploaded after the spans are logged.
+            remote_trace_ids: Trace IDs whose spans are produced in a remote process.
+            span_logging_done: Event set once this write finishes, whatever the outcome.
+                The full-trace export of the same trace waits on it so that `start_trace`
+                observes the already-committed `spansLocation` tag.
         """
-        with ServerWorkspaceContext(workspace) if workspace else nullcontext():
-            try:
-                self._client.log_spans(experiment_id, spans)
-            except NotImplementedError:
-                # Silently skip if the store doesn't support log_spans. This is expected for stores
-                # that don't implement span-level logging, and we don't want to spam warnings for
-                # every span.
-                self._store_supports_log_spans = False
-            except RestException as e:
-                # When the FileStore is behind the tracking server, it returns 501 exception.
-                # However, the OTLP endpoint returns general HTTP error, not MlflowException, which
-                # does not include error_code in the body and handled as a general server side
-                # error. Hence, we need to check the message to handle this case.
-                if "REST OTLP span logging is not supported" in e.message:
+        try:
+            with ServerWorkspaceContext(workspace) if workspace else nullcontext():
+                try:
+                    self._client.log_spans(experiment_id, spans)
+                except NotImplementedError:
+                    # Silently skip if the store doesn't support log_spans. This is expected for
+                    # stores that don't implement span-level logging, and we don't want to spam
+                    # warnings for every span.
                     self._store_supports_log_spans = False
-                else:
+                except RestException as e:
+                    # When the FileStore is behind the tracking server, it returns 501 exception.
+                    # However, the OTLP endpoint returns general HTTP error, not MlflowException,
+                    # which does not include error_code in the body and handled as a general
+                    # server side error. Hence, we need to check the message to handle this case.
+                    if "REST OTLP span logging is not supported" in e.message:
+                        self._store_supports_log_spans = False
+                    else:
+                        _logger.debug(f"Failed to log span to MLflow backend: {e}")
+                except Exception as e:
                     _logger.debug(f"Failed to log span to MLflow backend: {e}")
-            except Exception as e:
-                _logger.debug(f"Failed to log span to MLflow backend: {e}")
-            else:
-                if remote_trace_ids:
-                    self._upload_remote_span_attachments(spans, remote_trace_ids)
+                else:
+                    if remote_trace_ids:
+                        self._upload_remote_span_attachments(spans, remote_trace_ids)
+        finally:
+            if span_logging_done is not None:
+                span_logging_done.set()
 
     def _upload_remote_span_attachments(
         self, spans: list[Span], remote_trace_ids: set[str]
@@ -378,6 +441,10 @@ class MlflowV3SpanExporter(SpanExporter):
             returned_trace_info = None
             try:
                 if trace:
+                    # Order the trace creation after the span write of the same trace, so the
+                    # returned trace info already carries `spansLocation` and the payload is not
+                    # uploaded to the artifact repo on top of the spans written to the store.
+                    self._wait_for_pending_span_logging(trace.info.trace_id)
                     add_size_stats_to_trace_metadata(trace)
                     returned_trace_info = self._client.start_trace(trace.info)
 
