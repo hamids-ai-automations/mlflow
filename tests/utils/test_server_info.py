@@ -51,6 +51,23 @@ def test_fetch_server_info_uses_expected_request_arguments():
     assert kwargs["raise_on_status"] is False
 
 
+def test_fetch_server_info_uses_configured_probe_timeout_and_retries(monkeypatch):
+    monkeypatch.setenv("MLFLOW_SERVER_PROBE_TIMEOUT", "30")
+    monkeypatch.setenv("MLFLOW_SERVER_PROBE_MAX_RETRIES", "2")
+
+    creds = MlflowHostCreds("https://example.com")
+    with mock.patch(
+        "mlflow.utils.server_info.http_request",
+        return_value=_mock_response(status_code=200, json_body={"store_type": "SqlStore"}),
+    ) as mock_http:
+        response = fetch_server_info(creds)
+
+    assert response.status_code == 200
+    _, kwargs = mock_http.call_args
+    assert kwargs["timeout"] == 30
+    assert kwargs["max_retries"] == 2
+
+
 def test_fetch_server_info_caches_successful_response():
     creds = MlflowHostCreds("https://example.com")
 

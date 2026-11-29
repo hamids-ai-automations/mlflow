@@ -3465,6 +3465,37 @@ def test_log_spans_with_version_check():
     assert elapsed_time < 5, f"Version check took {elapsed_time}s, should timeout within 3s"
 
 
+def test_server_version_probe_honors_probe_configuration(monkeypatch):
+    monkeypatch.setenv("MLFLOW_SERVER_PROBE_TIMEOUT", "30")
+    monkeypatch.setenv("MLFLOW_SERVER_PROBE_MAX_RETRIES", "2")
+    RestStore._get_server_version.cache_clear()
+
+    spans = _create_test_spans()
+    experiment_id = "exp-probe-config"
+    creds = MlflowHostCreds("https://configured-probe-host")
+    store = RestStore(lambda: creds)
+
+    with mock.patch(
+        "mlflow.store.tracking.rest_store.http_request",
+        side_effect=[
+            _create_mock_response(text="3.5.0"),  # version response
+            _create_mock_response(),  # OTLP response
+        ],
+    ) as mock_http:
+        assert store.log_spans(experiment_id, spans) == spans
+
+        mock_http.assert_any_call(
+            host_creds=creds,
+            endpoint="/version",
+            method="GET",
+            timeout=30,
+            max_retries=2,
+            # Configured retries must not be silently capped by the SDK retry timeout
+            retry_timeout_seconds=None,
+            raise_on_status=True,
+        )
+
+
 def test_server_version_check_caching():
     spans = _create_test_spans()
     experiment_id = "exp-123"

@@ -7,6 +7,10 @@ from collections import OrderedDict
 from dataclasses import dataclass, field
 from typing import Any
 
+from mlflow.environment_variables import (
+    MLFLOW_SERVER_PROBE_MAX_RETRIES,
+    MLFLOW_SERVER_PROBE_TIMEOUT,
+)
 from mlflow.utils.rest_utils import MlflowHostCreds, http_request
 
 SERVER_INFO_ENDPOINT = "/api/3.0/mlflow/server-info"
@@ -96,8 +100,8 @@ def _fetch_server_info_response(host_creds: MlflowHostCreds, endpoint: str) -> S
             host_creds=host_creds,
             endpoint=endpoint,
             method="GET",
-            timeout=3,
-            max_retries=0,
+            timeout=MLFLOW_SERVER_PROBE_TIMEOUT.get(),
+            max_retries=MLFLOW_SERVER_PROBE_MAX_RETRIES.get(),
             raise_on_status=False,
         )
     except Exception as exc:  # pragma: no cover - behavior validated by callers
